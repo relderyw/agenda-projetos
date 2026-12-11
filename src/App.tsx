@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { LayoutDashboard, ListTodo, BookOpen, ChevronRight, ChevronDown, Sun, Moon, Kanban, Calendar, LogOut, RefreshCw, Menu, X as IconX, ShieldAlert, CheckCircle2, UserCheck, Users, AlertTriangle, Bell, BellOff, Building2, Palette, Wallet } from 'lucide-react'
 import { defaultActivities, defaultThemes, defaultUsers, defaultHenkatens } from './data'
 import { INITIAL_BUDGET_ITEMS } from './data/defaultBudget'
@@ -17,6 +17,14 @@ import BudgetTab from './components/BudgetTab'
 import SuperAdminTab from './components/SuperAdminTab'
 import Login from './components/Login'
 import { dbService } from './services/db'
+import {
+  clearDataCache,
+  getDataDiagnosticsSnapshot,
+  resetDataDiagnostics,
+  setActiveListeners,
+  subscribeDataDiagnostics,
+  type DataDiagnosticsSnapshot,
+} from './services/dataCache'
 import { requestNotificationPermission, getNotificationPermission, fireOverdueNotifications, getOverdueActivities, sendWebhookNotification } from './services/notificationService'
 import { supabase } from './lib/supabase'
 import './App.css'
@@ -56,7 +64,10 @@ export default function App() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [analystFeedbacks, setAnalystFeedbacks] = useState<AnalystFeedback[]>([]);
-  const [isFirstLoad, setIsFirstLoad] = useState(true);
+  const isFirstLoadRef = useRef(true);
+  const loadGenerationRef = useRef(0);
+  const previousOrgRef = useRef<string | null>(null);
+  const [dataDiagnostics, setDataDiagnostics] = useState<DataDiagnosticsSnapshot>(getDataDiagnosticsSnapshot);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     return (localStorage.getItem('theme') as ThemeMode) || 'dark'
   });
@@ -216,49 +227,146 @@ export default function App() {
   }, [currentUser, isAgendaClosedToday, getMyPendingCount]);
 
 
-  const loadData = useCallback(async (resolvedOrgId?: string | null) => {
-    // Only show the central spinner on the very first app load
-    if (isFirstLoad) setLoading(true);
-    
+  const loadModuleData = useCallback(async (tab: Tab, resolvedOrgId?: string | null) => {
+    if (document.visibilityState === 'hidden') return;
+    const generation = ++loadGenerationRef.current;
+    if (isFirstLoadRef.current) setLoading(true);
+
     try {
-      const [a, t, u, h, l, k, hol, abs, emp, ove, staffing, sec, fb, bud] = await Promise.all([
-        dbService.getActivities(resolvedOrgId ?? undefined),
-        dbService.getThemes(resolvedOrgId ?? undefined),
-        dbService.getUsers(resolvedOrgId ?? undefined),
-        dbService.getHenkatens(resolvedOrgId ?? undefined),
-        dbService.getTodayLogs(resolvedOrgId ?? undefined),
-        dbService.getKnowledgeBase(resolvedOrgId ?? undefined),
-        dbService.getHolidays(resolvedOrgId ?? undefined),
-        dbService.getAbsenteeism(resolvedOrgId ?? undefined),
-        dbService.getEmployees(resolvedOrgId ?? undefined),
-        dbService.getOvertimes(resolvedOrgId ?? undefined),
-        dbService.getStaffingData(resolvedOrgId ?? undefined),
-        resolvedOrgId ? dbService.getOrgSectors(resolvedOrgId) : Promise.resolve([]),
-        dbService.getAnalystFeedbacks(resolvedOrgId ?? undefined),
-        dbService.getBudgetItems(resolvedOrgId ?? undefined)
+      const orgId = resolvedOrgId ?? undefined
+      const [activitiesData, usersData] = await Promise.all([
+        dbService.getActivities(orgId),
+        dbService.getUsers(orgId),
       ])
-      setActivities(a)
-      setThemes(t)
-      setUsers(u)
-      setHenkatens(h)
-      setLogs(l)
-      setKnowledgeBase(k)
-      setHolidays(hol)
-      setAbsenteeism(abs)
-      setEmployees(emp)
-      setOvertimes(ove)
-      setStaffingBoards(staffing.boards)
-      setStaffingColumns(staffing.columns)
-      setStaffingRows(staffing.rows)
-      setStaffingCells(staffing.cells)
-      setSectors(sec)
-      setAnalystFeedbacks(fb)
-      setBudgetItems(bud)
+      if (generation !== loadGenerationRef.current) return
+      setActivities(activitiesData)
+      setUsers(usersData)
+
+      switch (tab) {
+        case 'atividades':
+        case 'kanban': {
+          const [themesData, holidaysData, sectorsData] = await Promise.all([
+            dbService.getThemes(orgId),
+            dbService.getHolidays(orgId),
+            resolvedOrgId ? dbService.getOrgSectors(resolvedOrgId) : Promise.resolve([]),
+          ])
+          if (generation !== loadGenerationRef.current) return
+          setThemes(themesData)
+          setHolidays(holidaysData)
+          setSectors(sectorsData)
+          break
+        }
+        case 'dashboard': {
+          const [themesData, absenteeismData, employeesData, holidaysData] = await Promise.all([
+            dbService.getThemes(orgId),
+            dbService.getAbsenteeism(orgId),
+            dbService.getEmployees(orgId),
+            dbService.getHolidays(orgId),
+          ])
+          if (generation !== loadGenerationRef.current) return
+          setThemes(themesData)
+          setAbsenteeism(absenteeismData)
+          setEmployees(employeesData)
+          setHolidays(holidaysData)
+          break
+        }
+        case 'henkatens': {
+          const henkatenData = await dbService.getHenkatens(orgId)
+          if (generation !== loadGenerationRef.current) return
+          setHenkatens(henkatenData)
+          break
+        }
+        case 'cadastros': {
+          const [themesData, holidaysData, sectorsData] = await Promise.all([
+            dbService.getThemes(orgId),
+            dbService.getHolidays(orgId),
+            resolvedOrgId ? dbService.getOrgSectors(resolvedOrgId) : Promise.resolve([]),
+          ])
+          if (generation !== loadGenerationRef.current) return
+          setThemes(themesData)
+          setHolidays(holidaysData)
+          setSectors(sectorsData)
+          break
+        }
+        case 'conhecimento': {
+          const [knowledgeData, sectorsData, feedbackData] = await Promise.all([
+            dbService.getKnowledgeBase(orgId),
+            resolvedOrgId ? dbService.getOrgSectors(resolvedOrgId) : Promise.resolve([]),
+            dbService.getAnalystFeedbacks(orgId),
+          ])
+          if (generation !== loadGenerationRef.current) return
+          setKnowledgeBase(knowledgeData)
+          setSectors(sectorsData)
+          setAnalystFeedbacks(feedbackData)
+          break
+        }
+        case 'absenteismo': {
+          const [employeesData, absenteeismData, overtimeData, holidaysData] = await Promise.all([
+            dbService.getEmployees(orgId),
+            dbService.getAbsenteeism(orgId),
+            dbService.getOvertimes(orgId),
+            dbService.getHolidays(orgId),
+          ])
+          if (generation !== loadGenerationRef.current) return
+          setEmployees(employeesData)
+          setAbsenteeism(absenteeismData)
+          setOvertimes(overtimeData)
+          setHolidays(holidaysData)
+          break
+        }
+        case 'quadroPessoal': {
+          const staffingData = await dbService.getStaffingData(orgId)
+          if (generation !== loadGenerationRef.current) return
+          setStaffingBoards(staffingData.boards)
+          setStaffingColumns(staffingData.columns)
+          setStaffingRows(staffingData.rows)
+          setStaffingCells(staffingData.cells)
+          break
+        }
+        case 'budget': {
+          const budgetData = await dbService.getBudgetItems(orgId)
+          if (generation !== loadGenerationRef.current) return
+          setBudgetItems(budgetData)
+          break
+        }
+        case 'logs': {
+          const logsData = await dbService.getTodayLogs(orgId)
+          if (generation !== loadGenerationRef.current) return
+          setLogs(logsData)
+          break
+        }
+        case 'superadmin': {
+          const organizationsData = await dbService.getOrganizations()
+          if (generation !== loadGenerationRef.current) return
+          setOrganizations(organizationsData)
+          if (resolvedOrgId) setSectors(await dbService.getOrgSectors(resolvedOrgId))
+          break
+        }
+      }
+    } catch (error: any) {
+      console.error('[Agenda] Falha ao carregar dados da aba:', error?.message || error)
+      showToast('error', 'Dados indisponíveis', 'Não foi possível atualizar. Os últimos dados disponíveis foram preservados.')
     } finally {
-      if (isFirstLoad) setLoading(false);
-      setIsFirstLoad(false);
+      if (generation === loadGenerationRef.current) {
+        if (isFirstLoadRef.current) setLoading(false)
+        isFirstLoadRef.current = false
+      }
     }
-  }, [isFirstLoad])
+  }, [showToast])
+
+  useEffect(() => {
+    return subscribeDataDiagnostics(setDataDiagnostics)
+  }, [])
+
+  useEffect(() => {
+    ;(window as any).__AGENDA_DATA_DIAGNOSTICS__ = {
+      getSnapshot: getDataDiagnosticsSnapshot,
+      reset: resetDataDiagnostics,
+    }
+    return () => {
+      delete (window as any).__AGENDA_DATA_DIAGNOSTICS__
+    }
+  }, [])
 
   // Recarrega dados sempre que o usuário logado ou a org selecionada mudar.
   // Para Super Admin: usa currentOrg.id. Para outros: usa organization_id do próprio usuário.
@@ -266,9 +374,11 @@ export default function App() {
   useEffect(() => {
     if (!currentUser) {
       // Pré-login: carrega todos os usuários (sem orgId) só para permitir a autenticação.
-      dbService.getUsers().then(allUsers => setUsers(allUsers));
+      dbService.getUsers().then(allUsers => setUsers(allUsers)).catch(error => {
+        console.error('[Agenda] Falha ao carregar usuários para login:', error?.message || error)
+      });
       setLoading(false);
-      setIsFirstLoad(false);
+      isFirstLoadRef.current = false;
       return;
     }
     // Pós-login: determina o orgId correto e recarrega tudo
@@ -278,31 +388,41 @@ export default function App() {
 
     // Super Admin sem org ainda selecionada: carrega orgs e espera seleção
     if (currentUser.role === 'Super Admin' && !orgId && !currentOrg) {
-      dbService.getOrganizations().then(orgs => {
-        setOrganizations(orgs);
-        if (orgs.length > 0) {
-          setCurrentOrg(orgs[0]);
-          // O setCurrentOrg vai re-disparar este useEffect com a org preenchida
-        } else {
+      dbService.getOrganizations()
+        .then(orgs => {
+          setOrganizations(orgs);
+          if (orgs.length > 0) {
+            setCurrentOrg(orgs[0]);
+          } else {
+            setLoading(false);
+            isFirstLoadRef.current = false;
+          }
+        })
+        .catch(error => {
+          console.error('[Agenda] Falha ao carregar organizações:', error?.message || error)
           setLoading(false);
-          setIsFirstLoad(false);
-        }
-      });
+          isFirstLoadRef.current = false;
+          showToast('error', 'Dados indisponíveis', 'Não foi possível carregar as organizações.')
+        });
       return;
     }
 
     const run = async () => {
       // If regular user has no orgId, prevent data fetching of all records
       const safeOrgId = (!orgId && currentUser.role !== 'Super Admin') ? 'INVALID_ORG_ID' : orgId;
-      await loadData(safeOrgId);
+      await loadModuleData(activeTab, safeOrgId);
       // Depois de carregar os dados, também atualiza a lista de orgs para Super Admin
       if (currentUser.role === 'Super Admin') {
-        const orgs = await dbService.getOrganizations();
-        setOrganizations(orgs);
+        try {
+          const orgs = await dbService.getOrganizations();
+          setOrganizations(orgs);
+        } catch (error: any) {
+          console.error('[Agenda] Falha ao atualizar organizações:', error?.message || error)
+        }
       }
     };
     run();
-  }, [currentUser, currentOrg, loadData])
+  }, [currentUser, currentOrg, activeTab, loadModuleData, showToast])
 
   // Helper para chamadas manuais de refresh (botão, CRUD, migração, etc.)
   // Sempre resolve o orgId correto do usuário logado antes de chamar loadData.
@@ -313,8 +433,20 @@ export default function App() {
       : (currentUser.organization_id ?? null);
     
     const safeOrgId = (!orgId && currentUser.role !== 'Super Admin') ? 'INVALID_ORG_ID' : orgId;
-    await loadData(safeOrgId);
-  }, [currentUser, currentOrg, loadData]);
+    await loadModuleData(activeTab, safeOrgId);
+  }, [currentUser, currentOrg, activeTab, loadModuleData]);
+
+  useEffect(() => {
+    const orgId = currentOrg?.id || null
+    if (previousOrgRef.current !== orgId) {
+      previousOrgRef.current = orgId
+      setActivities([]); setThemes([]); setUsers([]); setHenkatens([]); setLogs([]);
+      setKnowledgeBase({ categories: [], activities: [], progress: [] });
+      setHolidays([]); setAbsenteeism([]); setEmployees([]); setOvertimes([]);
+      setStaffingBoards([]); setStaffingColumns([]); setStaffingRows([]); setStaffingCells([]);
+      setBudgetItems([]); setSectors([]); setAnalystFeedbacks([]);
+    }
+  }, [currentOrg?.id])
 
     // --- Realtime Presence & Logs Tracker Effect ---
   useEffect(() => {
@@ -356,59 +488,16 @@ export default function App() {
             target: row.target,
             timestamp: row.timestamp || new Date().toISOString()
           };
-          setLogs(prev => [mapped, ...prev.slice(0, 49)]);
-        }
-      })
-      // OUVIR LOGS EM TEMPO REAL (Pela Tabela)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'app_logs' }, (payload) => {
-        console.log('[DEBUG] Recebi log via Tabela:', payload.new);
-        const row = payload.new as any;
-        if (row) {
-          const mapped: LogEntry = {
-            id: row.id,
-            userId: row.user_id || row.userId,
-            userName: row.user_name || row.userName,
-            action: row.action,
-            target: row.target,
-            timestamp: row.timestamp || new Date().toISOString()
-          };
-          // Evitar duplicidade se já recebeu via Broadcast
           setLogs(prev => {
             if (prev.find(l => l.id === mapped.id)) return prev;
             return [mapped, ...prev.slice(0, 49)];
           });
         }
       })
-      // OUVIR ALTERAÇÕES NAS TABELAS PRINCIPAIS (Realtime)
-      // Debounce de 1.5s para evitar conflito com updates otimistas locais
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'activities' }, () => {
-        console.log('[REALTIME] Tabela activities atualizada, recarregando...');
-        clearTimeout((window as any)._rt_debounce_activities);
-        (window as any)._rt_debounce_activities = setTimeout(() => refreshData(), 1500);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'absenteeism' }, () => {
-        console.log('[REALTIME] Tabela absenteeism atualizada, recarregando...');
-        clearTimeout((window as any)._rt_debounce_absenteeism);
-        (window as any)._rt_debounce_absenteeism = setTimeout(() => refreshData(), 1500);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'employees' }, () => {
-        console.log('[REALTIME] Tabela employees atualizada, recarregando...');
-        clearTimeout((window as any)._rt_debounce_employees);
-        (window as any)._rt_debounce_employees = setTimeout(() => refreshData(), 1500);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'overtime' }, () => {
-        console.log('[REALTIME] Tabela overtime atualizada, recarregando...');
-        clearTimeout((window as any)._rt_debounce_overtime);
-        (window as any)._rt_debounce_overtime = setTimeout(() => refreshData(), 1500);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'henkatens' }, () => {
-        console.log('[REALTIME] Tabela henkatens atualizada, recarregando...');
-        clearTimeout((window as any)._rt_debounce_henkatens);
-        (window as any)._rt_debounce_henkatens = setTimeout(() => refreshData(), 1500);
-      })
       .subscribe(async (subStatus) => {
         if (subStatus === 'SUBSCRIBED') {
           setRealtimeStatus('connected');
+          setActiveListeners(1);
           await channel.track({
             userId: currentUser.id,
             userRole: currentUser.role,
@@ -419,17 +508,19 @@ export default function App() {
         }
       });
 
-    return () => { channel.unsubscribe(); };
-  }, [currentUser, refreshData]);
+    return () => {
+      channel.unsubscribe();
+      setActiveListeners(0);
+    };
+  }, [currentUser]);
 
-  // --- Fallback Polling (A cada 30 segundos, garante atualização caso realtime não esteja ativo) ---
   useEffect(() => {
     if (!currentUser) return;
-    const interval = setInterval(() => {
-      console.log('[POLLING] Sincronizando banco de dados em segundo plano...');
-      refreshData();
-    }, 30000);
-    return () => clearInterval(interval);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') refreshData();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [currentUser, refreshData]);
 
   // --- Migration: Corrigir Labels de Semanas (Executa uma vez por sessão se houver discrepância) ---
@@ -606,7 +697,8 @@ export default function App() {
       setThemes(oldThemes)
       showToast('error', 'Erro ao excluir', 'O tema não pôde ser removido da nuvem.')
     } else {
-      await dbService.saveLog({ userId: currentUser.id, userName: currentUser.name, action: 'Excluiu Tema', target: theme?.name })
+      const orgId = currentUser.role === 'Super Admin' ? currentOrg?.id : currentUser.organization_id;
+      await dbService.saveLog({ userId: currentUser.id, userName: currentUser.name, action: 'Excluiu Tema', target: theme?.name }, orgId)
       showToast('info', 'Tema Excluído', `O tema "${theme?.name}" foi removido.`)
     }
   }
@@ -1058,6 +1150,8 @@ export default function App() {
       setStaffingBoards([]); setStaffingColumns([]); setStaffingRows([]); setStaffingCells([]);
       setBudgetItems([]);
       setSectors([]); setOrganizations([]);
+      isFirstLoadRef.current = true
+      setLoading(true)
       // Se o usuário tem uma org definida, reseta currentOrg para a dele
       if (user.organization_id) {
         setCurrentOrg(null); // será definido ao carregar orgs se Super Admin, ou não usado para outros
@@ -1086,6 +1180,15 @@ export default function App() {
       }
     }
     if (confirm('Tem certeza que deseja sair?')) {
+      clearDataCache()
+      resetDataDiagnostics()
+      loadGenerationRef.current += 1
+      setActivities([]); setThemes([]); setUsers([]); setHenkatens([]); setLogs([]);
+      setKnowledgeBase({ categories: [], activities: [], progress: [] });
+      setHolidays([]); setAbsenteeism([]); setEmployees([]); setOvertimes([]);
+      setStaffingBoards([]); setStaffingColumns([]); setStaffingRows([]); setStaffingCells([]);
+      setBudgetItems([]); setSectors([]); setOrganizations([]);
+      setCurrentOrg(null)
       setCurrentUser(null)
     }
   }
@@ -1387,7 +1490,8 @@ export default function App() {
               id: crypto.randomUUID()
             };
             setLogs(prev => [newLog, ...prev.slice(0, 49)]);
-            await dbService.saveLog(newLog);
+            const orgId = currentUser.role === 'Super Admin' ? currentOrg?.id : currentUser.organization_id;
+            await dbService.saveLog(newLog, orgId);
 
             // 2. Disparar Webhook
             const todayFmt = (todayStr && todayStr.includes('-')) ? todayStr.split('-').reverse().join('/') : todayStr;
@@ -1412,6 +1516,13 @@ export default function App() {
 
       {/* ── Main ── */}
       <main className="main-content">
+        {(dataDiagnostics.staleData || dataDiagnostics.queryFailed) && (
+          <div className="data-stale-banner" role="status">
+            {dataDiagnostics.staleData
+              ? 'Dados exibidos podem estar desatualizados porque o Firebase está indisponível ou atingiu o limite de consultas. Novas tentativas serão suspensas por um minuto.'
+              : 'Não foi possível atualizar os dados. A consulta falhou; nenhum dado foi interpretado como ausência.'}
+          </div>
+        )}
         {activeTab === 'atividades' && (
           <AtividadesTab
             currentUser={currentUser}

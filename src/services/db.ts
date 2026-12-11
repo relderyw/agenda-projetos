@@ -1,9 +1,10 @@
 import {
   collection, doc, getDocs, setDoc, deleteDoc, addDoc,
   query, where, orderBy, limit, getDoc, writeBatch,
-  onSnapshot, serverTimestamp, Timestamp
+  serverTimestamp, Timestamp
 } from 'firebase/firestore'
 import { db } from '../lib/firebase'
+import { getCachedData, invalidateCollection } from './dataCache'
 import type {
   Activity, Theme, User, HenkatenEvent, LogEntry,
   KnowledgeCategory, KnowledgeActivity, KnowledgeProgress, Holiday,
@@ -28,12 +29,17 @@ async function getAll<T>(
   orderField?: string,
   orderDir: 'asc' | 'desc' = 'asc'
 ): Promise<T[]> {
-  try {
+  const scope = filters.find(f => f.field === 'organization_id')?.value || 'public'
+  const filterKey = filters.map(f => `${f.field}:${String(f.value)}`).join('|')
+  const cacheKey = `${scope}:${colName}:${filterKey}:${orderField || ''}:${orderDir}`
+
+  return getCachedData(cacheKey, async () => {
     let q: any = colRef(colName)
     const constraints: any[] = []
     for (const f of filters) {
       constraints.push(where(f.field, '==', f.value))
     }
+
     if (constraints.length > 0) q = query(q, ...constraints)
     const snap = await getDocs(q)
     let list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) })) as T[]
@@ -53,11 +59,26 @@ async function getAll<T>(
       })
     }
 
-    return list
-  } catch (e: any) {
-    console.error(`[Firebase] getAll(${colName}) error:`, e.message)
-    return []
-  }
+    return { data: list, documentCount: snap.size }
+  })
+}
+
+async function getIn<T>(
+  colName: string,
+  field: string,
+  values: string[],
+  orderField?: string
+): Promise<T[]> {
+  if (values.length === 0) return []
+  const cacheKey = `related:${colName}:${field}:${values.sort().join(',')}:${orderField || ''}`
+  return getCachedData(cacheKey, async () => {
+    const snap = await getDocs(query(colRef(colName), where(field, 'in', values)))
+    const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) })) as T[]
+    if (orderField) {
+      list.sort((a: any, b: any) => String(a[orderField] ?? '').localeCompare(String(b[orderField] ?? '')))
+    }
+    return { data: list, documentCount: snap.size }
+  })
 }
 
 async function upsert(colName: string, id: string, data: Record<string, any>) {
@@ -68,6 +89,7 @@ async function upsert(colName: string, id: string, data: Record<string, any>) {
       if (v !== undefined) clean[k] = v
     }
     await setDoc(docRef(colName, id), clean, { merge: true })
+    invalidateCollection(colName)
     return { error: null }
   } catch (e: any) {
     console.error(`[Firebase] upsert(${colName}, ${id}) error:`, e.message)
@@ -78,6 +100,7 @@ async function upsert(colName: string, id: string, data: Record<string, any>) {
 async function remove(colName: string, id: string) {
   try {
     await deleteDoc(docRef(colName, id))
+    invalidateCollection(colName)
     return { error: null }
   } catch (e: any) {
     console.error(`[Firebase] remove(${colName}, ${id}) error:`, e.message)
@@ -85,47 +108,9 @@ async function remove(colName: string, id: string) {
   }
 }
 
-// ─── REALTIME LISTENERS (substitui Supabase Realtime) ─────────────────────────
-type LogListener = (log: LogEntry) => void
-const logListeners: LogListener[] = []
-let _unsubscribeLogs: (() => void) | null = null
-
-function startLogListener(orgId?: string) {
-  if (_unsubscribeLogs) return
-  const constraints: any[] = [limit(10)]
-  if (orgId) constraints.push(where('organization_id', '==', orgId))
-  const q = query(colRef('app_logs'), ...constraints)
-  _unsubscribeLogs = onSnapshot(q, snap => {
-    snap.docChanges().forEach(change => {
-      if (change.type === 'added') {
-        const row = change.doc.data()
-        const log: LogEntry = {
-          id: change.doc.id,
-          userId: row.user_id || row.userId,
-          userName: row.user_name || row.userName,
-          action: row.action,
-          target: row.target,
-          timestamp: row.timestamp || new Date().toISOString()
-        }
-        logListeners.forEach(fn => fn(log))
-      }
-    })
-  })
-}
-
 // ─── DBSERVICE ────────────────────────────────────────────────────────────────
 
 export const dbService = {
-
-  // Permite que componentes escutem logs em tempo real (mesmo comportamento do Supabase Realtime)
-  onNewLog(listener: LogListener, orgId?: string) {
-    logListeners.push(listener)
-    startLogListener(orgId)
-    return () => {
-      const idx = logListeners.indexOf(listener)
-      if (idx !== -1) logListeners.splice(idx, 1)
-    }
-  },
 
   // ─── TEMAS ────────────────────────────────────────────────────────────────
 
@@ -270,6 +255,7 @@ export const dbService = {
         }
         await batch.commit()
       }
+      invalidateCollection('activities')
       return { error: null }
     } catch (e: any) {
       console.error('[Firebase] saveActivitiesBatch error:', e.message)
@@ -319,30 +305,34 @@ export const dbService = {
   // ─── LOGS ─────────────────────────────────────────────────────────────────
 
   async getTodayLogs(orgId?: string): Promise<LogEntry[]> {
-    try {
-      const yesterday = new Date()
-      yesterday.setDate(yesterday.getDate() - 1)
-      const dateStr = yesterday.toISOString()
+    const yesterday = new Date()
+    yesterday.setDate(yesterday.getDate() - 1)
+    const dateStr = yesterday.toISOString()
+    const scope = orgId || 'public'
+    const cacheKey = `${scope}:app_logs:recent:${dateStr}`
 
-      const filters = orgId ? [{ field: 'organization_id', value: orgId }] : []
-      const rows = await getAll<any>('app_logs', filters)
-      
-      return rows
-        .filter(r => (r.timestamp || '') >= dateStr)
-        .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
-        .slice(0, 100)
-        .map(row => ({
-          id: row.id,
-          userId: row.user_id || row.userId,
-          userName: row.user_name || row.userName,
-          action: row.action,
-          target: row.target,
-          timestamp: row.timestamp || new Date().toISOString()
-        } as LogEntry))
-    } catch (e: any) {
-      console.error('[Firebase] getTodayLogs error:', e.message)
-      return []
-    }
+    const rows = await getCachedData<Array<Record<string, any>>>(cacheKey, async () => {
+      const constraints: any[] = [
+        where('timestamp', '>=', dateStr),
+        orderBy('timestamp', 'desc'),
+        limit(100),
+      ]
+      if (orgId) constraints.unshift(where('organization_id', '==', orgId))
+      const snap = await getDocs(query(colRef('app_logs'), ...constraints))
+      return {
+        data: snap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) })),
+        documentCount: snap.size,
+      }
+    })
+
+    return rows.map(row => ({
+      id: row.id,
+      userId: row.user_id || row.userId,
+      userName: row.user_name || row.userName,
+      action: row.action,
+      target: row.target,
+      timestamp: row.timestamp || new Date().toISOString()
+    } as LogEntry))
   },
 
   async saveLog(log: Omit<LogEntry, 'id' | 'timestamp'>, orgId?: string) {
@@ -359,6 +349,7 @@ export const dbService = {
         ...(orgId ? { organization_id: orgId } : {})
       }
       await setDoc(docRef('app_logs', id), payload)
+      invalidateCollection('app_logs')
       return { error: null }
     } catch (e: any) {
       console.error('[Firebase] saveLog error:', e.message)
@@ -540,6 +531,7 @@ export const dbService = {
       const batch = writeBatch(db)
       snap.docs.forEach(d => batch.delete(d.ref))
       await batch.commit()
+      invalidateCollection('absenteeism')
       return { data: null, error: null }
     } catch (e: any) {
       return { data: null, error: e }
@@ -634,15 +626,19 @@ export const dbService = {
       if (boards.length === 0) return emptyResult
 
       const boardIds = boards.map(b => b.id)
+      const chunks: string[][] = []
+      for (let i = 0; i < boardIds.length; i += 10) {
+        chunks.push(boardIds.slice(i, i + 10))
+      }
 
-      // Busca columns e rows por boardId (Firestore não tem IN queries > 10 itens, mas para esse caso está ok)
-      const [allCols, allRows] = await Promise.all([
-        getAll<any>('staffing_columns', [], 'order'),
-        getAll<any>('staffing_rows', [], 'order'),
+      const [columnChunks, rowChunks] = await Promise.all([
+        Promise.all(chunks.map(ids => getIn<any>('staffing_columns', 'board_id', ids, 'order'))),
+        Promise.all(chunks.map(ids => getIn<any>('staffing_rows', 'board_id', ids, 'order'))),
       ])
+      const allCols = columnChunks.flat()
+      const allRows = rowChunks.flat()
 
       const columns: StaffingColumn[] = allCols
-        .filter((c: any) => boardIds.includes(c.board_id || c.boardId))
         .map((c: any) => ({
           id: c.id,
           boardId: c.board_id || c.boardId,
@@ -653,7 +649,6 @@ export const dbService = {
         }))
 
       const rows: StaffingRow[] = allRows
-        .filter((r: any) => boardIds.includes(r.board_id || r.boardId))
         .map((r: any) => ({
           id: r.id,
           boardId: r.board_id || r.boardId,
@@ -662,10 +657,15 @@ export const dbService = {
           order: r.order
         }))
 
-      const rowIds = new Set(rows.map(r => r.id))
-      const allCells = await getAll<any>('staffing_cells')
-      const cells: StaffingCell[] = allCells
-        .filter((c: any) => rowIds.has(c.row_id || c.rowId))
+      const rowChunksForCells: string[][] = []
+      const rowIds = rows.map(r => r.id)
+      for (let i = 0; i < rowIds.length; i += 10) {
+        rowChunksForCells.push(rowIds.slice(i, i + 10))
+      }
+      const cellChunks = await Promise.all(
+        rowChunksForCells.map(ids => getIn<any>('staffing_cells', 'row_id', ids))
+      )
+      const cells: StaffingCell[] = cellChunks.flat()
         .map((c: any) => ({
           id: c.id,
           rowId: c.row_id || c.rowId,
@@ -835,6 +835,7 @@ export const dbService = {
         }
         await batch.commit()
       }
+      invalidateCollection('budget_items')
       return { error: null }
     } catch (err: any) {
       console.error('saveBudgetBatch error:', err)

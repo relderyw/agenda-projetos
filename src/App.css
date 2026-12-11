@@ -6560,3 +6560,17 @@ select option {
   color: var(--accent-primary);
 }
 
+.data-stale-banner {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid #f59e0b;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
